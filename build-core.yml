@@ -1,0 +1,128 @@
+name: Build Core KiriKiri (armeabi-v7a)
+
+# Tahap terpisah dari build APK: membangun dependency + .so mesin
+# Kirikiroid2Yuri untuk 32-bit memakai script di core/scripts/.
+# Hasil: artifact core-v7a berisi libkrkr2yuri.so (armeabi-v7a).
+# Cara memasangnya ke aplikasi: core/INTEGRASI.md Tahap C.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-core-v7a:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      # WAJIB sebelum clone/submodule apa pun: submodule cocos2d-x lama masih
+      # memakai protokol git:// (dan sebagian git@) yang sudah dimatikan
+      # GitHub — koneksinya selalu timeout. Alihkan semuanya ke https sejak
+      # awal, supaya clone rekursif di script fetch engine langsung memakai
+      # https (script engine sendiri baru memasang pengalihan ini SETELAH
+      # clone rekursifnya selesai — itu penyebab build pertama tersangkut).
+      - name: Alihkan protokol git ke https
+        run: |
+          git config --global url."https://github.com/".insteadOf "git://github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --list | grep insteadOf || true
+
+      - name: Ambil Kirikiroid2Yuri (basis mesin)
+        run: |
+          git clone --depth 1 https://github.com/YuriSizuku/Kirikiroid2Yuri.git engine
+          cd engine && git rev-parse HEAD
+
+      - name: Pasang script v7a
+        run: |
+          cp core/scripts/_android32.sh core/scripts/cross_android32.sh engine/script/
+          chmod +x engine/script/cross_android32.sh
+
+      - name: Siapkan python2 (untuk download-deps cocos2d-x)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python2 p7zip-full wget git cmake make
+
+      # SDK/NDK bawaan runner + sdkmanager paket bernama valid (pola Faris).
+      - name: Siapkan Android NDK 25
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | sort | tail -1)
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "ndk;25.2.9519653" "platforms;android-29" "build-tools;33.0.2" "cmake;3.22.1"
+
+      # Cache dipulihkan SEBELUM langkah persiapan port di bawah, supaya
+      # langkah p7zip sesudahnya bisa memeriksa & memperbaiki isi hasil
+      # restore (bukan sebaliknya, tertimpa restore).
+      - name: Cache dependency core
+        uses: actions/cache@v4
+        with:
+          path: |
+            engine/thirdparty/build
+            engine/thirdparty/port
+          # v2: cache v1 berpotensi berisi sisa build NDK 30 dari run kedua.
+          key: krkr2yuri-ports-v7a-v2
+
+      # PAKSA NDK 25: script engine memilih NDK dengan `ls | tail -1` (yang
+      # TERBARU), dan runner membawa NDK 27/29/30 bawaan — run kedua terbukti
+      # memilih NDK 30 dan gagal di breakpad (wcscasecmp) + SDL2
+      # (ALooper_pollAll) karena engine ini hanya teruji di NDK 25. Hapus
+      # semua NDK lain dari runner (sifatnya sekali pakai) agar yang terpilih
+      # pasti 25.2.9519653.
+      - name: Paksa NDK 25 (hapus NDK lain di runner)
+        run: |
+          find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 ! -name "25.2.9519653" -exec rm -rf {} +
+          ls "$ANDROID_HOME/ndk"
+
+      # PERBAIKI p7zip: script engine mengekstrak p7zip_16.02.tar.bz2 dengan
+      # `tar zxf` (mode gzip) sehingga ekstraknya selalu gagal ("not in gzip
+      # format") dan port p7zip tidak pernah ada — run kedua mati di
+      # 'p7zip/C/7z.h' file not found. Ekstrak dengan benar di sini;
+      # fetch engine akan melewatinya karena foldernya sudah ada.
+      - name: Siapkan p7zip 16.02 (ekstrak .tar.bz2 dengan benar)
+        run: |
+          # Periksa folder jni yang benar-benar dibutuhkan build, bukan
+          # sekadar folder p7zip_16.02: run gagal bisa meninggalkan folder
+          # berisi build_android32 saja tanpa source.
+          if [ ! -d engine/thirdparty/port/p7zip_16.02/CPP/ANDROID/7za/jni ]; then
+            wget -q https://sourceforge.net/projects/p7zip/files/p7zip/16.02/p7zip_16.02_src_all.tar.bz2 -O /tmp/p7zip.tar.bz2
+            tar xjf /tmp/p7zip.tar.bz2 -C engine/thirdparty/port
+          fi
+          ls engine/thirdparty/port/p7zip_16.02/CPP/ANDROID/7za/jni
+
+      # Periksa jalur SDK/NDK SEBELUM build, dan gagal cepat bila kosong.
+      # Pelajaran dari run pertama (gagal 15:30 UTC): script engine memakai
+      # ANDROID_HOME apa adanya; bila variabel itu kosong ia diam-diam
+      # memakai jalur bawaan penulisnya (/d/Software/...) sehingga NDK,
+      # toolchain CMake, dan compiler semuanya tidak ketemu dan errornya
+      # beruntun ratusan baris. Runner GitHub sebenarnya SUDAH menyediakan
+      # ANDROID_HOME — jangan menimpanya dengan ekspresi ${{ env.* }} yang
+      # kosong seperti pada workflow versi pertama.
+      - name: Periksa jalur Android SDK/NDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          test -n "$ANDROID_HOME" || { echo "::error::ANDROID_HOME kosong"; exit 1; }
+          ls "$ANDROID_HOME/ndk"
+          NDK_DIR=$(ls -d "$ANDROID_HOME"/ndk/*/ | sort | tail -1)
+          echo "NDK terpilih: $NDK_DIR"
+          case "$NDK_DIR" in *25.2.9519653*) ;; *) echo "::error::NDK terpilih bukan 25.2.9519653: $NDK_DIR"; exit 1;; esac
+          test -f "${NDK_DIR}build/cmake/android.toolchain.cmake" || { echo "::error::android.toolchain.cmake tidak ditemukan di $NDK_DIR"; exit 1; }
+          ls "${NDK_DIR}toolchains/llvm/prebuilt"
+
+      - name: Build dependency + core (armeabi-v7a)
+        working-directory: engine/script
+        run: bash cross_android32.sh
+
+      - name: Kumpulkan .so v7a
+        run: |
+          mkdir -p out/armeabi-v7a
+          find engine/build_android32 engine/project -name "libkrkr2yuri.so" -exec cp -v {} out/armeabi-v7a/ \; || true
+          ls -lhR out
+          test -f out/armeabi-v7a/libkrkr2yuri.so || { echo "::error::libkrkr2yuri.so v7a tidak lahir — baca log langkah build"; exit 1; }
+          file out/armeabi-v7a/libkrkr2yuri.so
+
+      - name: Unggah core v7a
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-v7a
+          path: out/
+          retention-days: 7
